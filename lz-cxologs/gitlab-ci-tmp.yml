@@ -1,0 +1,198 @@
+# auto generated
+default:
+  image: docker.registry:5000/terraform-azure:latest
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://scm.clubmed.com
+
+variables:
+  ARM_USE_OIDC: "true"
+  ARM_OIDC_TOKEN: $GITLAB_OIDC_TOKEN
+  ARM_TENANT_ID: "e0921cd5-8a3d-4e51-a56f-176998dbcf5c"
+  TF_LOG: "INFO"
+  TF_STATE_CONTAINER_NAME: "tfstate"
+  TF_CMD: "terraform -chdir=${ENV_DIR}"
+
+stages:
+  - init
+  - validate
+  - plan
+  - apply
+  - deploy
+  - destroy
+
+.dev-variables:
+  variables:
+    TF_STATE_RESOURCE_GROUP_NAME: "rg-dev-cxologs-terraform-state"
+    TF_STATE_STORAGE_ACCOUNT_NAME: "stodevcxologstfstate"
+    TF_STATE_SUBSCRIPTION_ID: "b110a84f-868a-473d-8fed-c27b9b343ce7"
+    ARM_SUBSCRIPTION_ID: "b110a84f-868a-473d-8fed-c27b9b343ce7"
+    ARM_CLIENT_ID: "046ba0a5-1813-4822-8331-6e136edb4c14"
+    ENV_DIR: "dev"
+    ENV_AUTO_STOP_IN: "never"
+
+.terraform_init:
+  before_script:
+    - echo "${ENV_DIR}"
+    - terraform init -backend-config="storage_account_name=${TF_STATE_STORAGE_ACCOUNT_NAME}" -backend-config="container_name=${TF_STATE_CONTAINER_NAME}" -backend-config="resource_group_name=${TF_STATE_RESOURCE_GROUP_NAME}" -backend-config="subscription_id=${TF_STATE_SUBSCRIPTION_ID}"
+    - terraform -chdir="${ENV_DIR}" init -backend-config="storage_account_name=${TF_STATE_STORAGE_ACCOUNT_NAME}" -backend-config="container_name=${TF_STATE_CONTAINER_NAME}" -backend-config="resource_group_name=${TF_STATE_RESOURCE_GROUP_NAME}" -backend-config="subscription_id=${TF_STATE_SUBSCRIPTION_ID}"
+
+.standard-rules:
+  rules:
+    - if: $AZ_PARENT_JOB_ID == null
+
+.init_storage:
+  script: |
+    az login  --service-principal \
+                --username ${ARM_CLIENT_ID} \
+                --tenant ${ARM_TENANT_ID} \
+                --federated-token $GITLAB_OIDC_TOKEN
+
+    az account set --subscription $TF_STATE_SUBSCRIPTION_ID
+    az group create --name $TF_STATE_RESOURCE_GROUP_NAME --location francecentral
+    # az storage account create --name $TF_STATE_STORAGE_ACCOUNT_NAME --resource-group $TF_STATE_RESOURCE_GROUP_NAME --location francecentral --sku Standard_LRS --min-tls-version TLS1_2
+    # az storage container create --name $TF_STATE_CONTAINER_NAME --account-name $TF_STATE_STORAGE_ACCOUNT_NAME
+    az provider register --namespace "Microsoft.App"
+
+
+init_storage_dev:
+  stage: init
+  extends:
+    - .standard-rules
+    - .dev-variables
+    - .init_storage
+
+terraform_format_dev:
+  stage: validate
+  extends: 
+    - .standard-rules
+    - .dev-variables
+  script:
+    - terraform fmt
+  needs:
+    - job: init_storage_dev
+  
+terraform_validate_dev:
+  stage: validate
+  extends:
+    - .standard-rules
+    - .dev-variables
+  script:
+    - !reference [.terraform_init, before_script]
+    -  ${TF_CMD} validate
+  needs:
+    - job: init_storage_dev
+
+terraform_plan_dev:
+  stage: plan
+  environment:
+    name: dev
+    action: prepare
+  extends:
+    - .standard-rules
+    - .dev-variables
+  script:
+    - !reference [.terraform_init, before_script]
+    - ${TF_CMD} plan -out tfplan
+  artifacts:
+    paths:
+      - ${ENV_DIR}/tfplan
+  needs:
+    - job: terraform_format_dev
+    - job: terraform_validate_dev
+
+terraform_apply_dev:
+  stage: apply
+  environment: 
+    name: dev
+    action: start
+    on_stop: terraform_destroy_dev
+    auto_stop_in: ${ENV_AUTO_STOP_IN}
+  when: manual
+  extends:
+    - .standard-rules
+    - .dev-variables
+    - .deploy_dev
+  needs:
+    - job: terraform_plan_dev
+      artifacts: true
+  script:
+    - !reference [.terraform_init, before_script]
+    - ${TF_CMD} apply tfplan
+
+
+terraform_destroy_dev:
+  stage: destroy
+  environment:
+    name: dev
+    action: stop
+  when: manual
+  extends:
+    - .standard-rules
+    - .dev-variables
+    - .destroy_dev
+  script:
+    - !reference [.terraform_init, before_script]
+    - ${TF_CMD} destroy -auto-approve
+
+.deploy_script:
+  when: manual
+  variables:
+    IMAGE_NAME: app-cxologs
+  script: 
+    - >
+      curl -k --location --output artifacts.zip
+      "${CI_API_V4_URL}/projects/${AZ_PARENT_PROJECT_ID}/jobs/${AZ_PARENT_JOB_ID}/artifacts"
+      --header "JOB-TOKEN: ${CI_JOB_TOKEN}"
+    - unzip artifacts.zip -d deploy
+    - echo "##### Logging-in to the Azure user-assigned managed identity"
+    - az login --service-principal --tenant "${ARM_TENANT_ID}" --username "${ARM_CLIENT_ID}" --federated-token "${ARM_OIDC_TOKEN}" --allow-no-subscriptions 
+    - cd deploy
+    - az acr build --resource-group ${RG} --registry ${REGISTRY} --image ${IMAGE_NAME}:${CI_ENVIRONMENT_NAME} .
+    - az webapp config container set --docker-custom-image-name ${REGISTRY}.azurecr.io/${IMAGE_NAME}:${CI_ENVIRONMENT_NAME}  --name ${WEBAPP}  --resource-group ${RG}
+  rules:
+    - if: $AZ_PARENT_JOB_ID != null
+  
+.destroy_script:
+  when: manual
+  variables:
+    IMAGE_NAME: app-cxologs
+  script: 
+    - echo "##### Logging-in to the Azure user-assigned managed identity"
+    - az login --service-principal --tenant "${ARM_TENANT_ID}" --username "${ARM_CLIENT_ID}" --federated-token "${ARM_OIDC_TOKEN}" --allow-no-subscriptions 
+    - echo "##### Deleting the Azure Container Registry image"
+    - az acr repository delete --name ${REGISTRY} --image ${IMAGE_NAME}:${CI_ENVIRONMENT_NAME} --yes
+    - echo "##### Deleting the Azure Web App container configuration"
+    - az webapp config container delete --name ${WEBAPP} --resource-group ${RG}
+
+  rules:
+    - if: $AZ_PARENT_JOB_ID != null
+
+
+
+.deploy_dev:
+  stage: deploy
+  environment: dev
+  variables:
+    RG: rg-dev-cxologs-francecentral-api
+    REGISTRY: crdevcxologsfrancecentral001
+    WEBAPP: app-dev-cxologs-frc-api-001
+  extends:
+    - .dev-variables
+    - .deploy_script
+  rules:
+      - if: $AZ_PARENT_JOB_ID != null
+
+
+.destroy_dev:
+  stage: destroy
+  environment: dev
+  variables:
+    RG: rg-dev-cxologs-francecentral-api
+    REGISTRY: crdevcxologsfrancecentral001
+    WEBAPP: app-dev-cxologs-frc-api-001
+  extends:
+    - .dev-variables
+    - .destroy_script
+  rules:
+      - if: $AZ_PARENT_JOB_ID != null

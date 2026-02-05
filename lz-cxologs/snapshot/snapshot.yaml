@@ -1,0 +1,3 @@
+ressources_list_for_snapshot:
+  - azurerm_storage_account
+  - azurerm_sql_database
